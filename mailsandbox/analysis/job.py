@@ -32,7 +32,7 @@ def apply_limits() -> None:
     _limit(resource.RLIMIT_CPU, int(os.environ.get("MAILSANDBOX_JOB_CPU_SECONDS", "240")))
     _limit(resource.RLIMIT_FSIZE, 300 * 1024 * 1024)
     _limit(resource.RLIMIT_NOFILE, 512)
-    _limit(resource.RLIMIT_AS, int(os.environ.get("MAILSANDBOX_JOB_MEMORY_MB", "4096")) * 1024 * 1024)
+    _limit(resource.RLIMIT_AS, int(os.environ.get("MAILSANDBOX_JOB_MEMORY_MB", "3072")) * 1024 * 1024)
 
 
 def main(argv: list[str]) -> int:

@@ -36,13 +36,12 @@ _STYLE_PROPERTIES = {
     "background-color", "border", "border-bottom", "border-collapse", "border-color",
     "border-left", "border-radius", "border-right", "border-spacing", "border-style",
     "border-top", "border-width", "color", "display", "font", "font-family", "font-size",
-    "font-style", "font-weight", "height", "letter-spacing", "line-height", "margin",
+    "font-style", "font-weight", "height", "line-height", "margin",
     "margin-bottom", "margin-left", "margin-right", "margin-top", "max-width", "min-width",
     "padding", "padding-bottom", "padding-left", "padding-right", "padding-top",
-    "text-align", "text-decoration", "text-indent", "text-transform", "vertical-align",
+    "text-align", "text-decoration", "text-transform", "vertical-align",
     "white-space", "width", "word-break", "word-wrap",
 }
-_SAFE_IMAGE_SRC = re.compile(r"^data:image/(png|jpeg|gif|webp);base64,[A-Za-z0-9+/=]+$")
 
 _WRAPPER = """<!doctype html>
 <html lang="de"><head><meta charset="utf-8">
@@ -53,9 +52,10 @@ body{{margin:16px;font:15px/1.5 system-ui,-apple-system,"Segoe UI",sans-serif;co
 img{{max-width:100%;height:auto}}
 table{{max-width:100%}}
 a[data-href]{{color:#0b57d0;text-decoration:underline;cursor:not-allowed}}
-a[data-href]:hover::after,a[data-href]:focus::after{{content:" \\2192  " attr(data-href);
-  background:#fff4ce;color:#5c3b00;border:1px solid #e0b040;border-radius:4px;
-  padding:1px 6px;margin-left:4px;font:12px/1.4 ui-monospace,monospace;text-decoration:none}}
+a[data-href]:hover::after,a[data-href]:focus::after{{all:initial;content:" \2192  " attr(data-href);
+  display:inline-block;background:#fff4ce;color:#5c3b00;border:1px solid #e0b040;border-radius:4px;
+  padding:1px 6px;margin-left:4px;font:12px/1.4 ui-monospace,monospace;letter-spacing:normal;
+  overflow-wrap:anywhere}}
 </style></head><body>
 {body}
 </body></html>
@@ -74,6 +74,9 @@ def sanitize_mail_html(html: str, cid_images: dict[str, str] | None = None) -> t
     # Keep the link target visible (hover) but not followable. The sanitiser
     # below does not allow `href` at all, so anything this rename misses is
     # simply dropped – safety never depends on this regex.
+    # A data-href the sender wrote himself would win over ours (first attribute
+    # counts) and show a target of his choosing – remove those first.
+    html = re.sub(r"(?i)data-href", "data-removed", html)
     html = re.sub(r"(?i)\bhref(\s*=)", r"data-href\1", html)
 
     def _replace_cid(match: re.Match) -> str:
@@ -83,9 +86,13 @@ def sanitize_mail_html(html: str, cid_images: dict[str, str] | None = None) -> t
 
     html = re.sub(r"""(?i)\bsrc\s*=\s*(["']?)cid:([^"'\s>]+)\1""", _replace_cid, html)
 
+    ours = set(cid_images.values())
+
     def _filter(tag: str, attr: str, value: str):
         if attr == "src":
-            if _SAFE_IMAGE_SRC.match(value):
+            # Only images we decoded and re-encoded ourselves are shown; data:
+            # URIs supplied by the sender never reach the browser's decoders.
+            if value in ours:
                 stats["inline_images"] += 1
                 return value
             return None

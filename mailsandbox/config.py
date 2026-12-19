@@ -25,6 +25,11 @@ class Settings:
     workers: int = field(default_factory=lambda: max(1, _int("WORKERS", 2)))
     auth_user: str = field(default_factory=lambda: os.environ.get("SANDBOX_USER", "sandbox"))
     auth_password: str = field(default_factory=lambda: os.environ.get("SANDBOX_PASSWORD", ""))
+    # Host names under which the UI may be addressed ("*" = any). Protects a
+    # locally running instance against DNS-rebinding attacks from web pages.
+    allowed_hosts: list[str] = field(default_factory=lambda: [
+        h.strip().lower() for h in os.environ.get("ALLOWED_HOSTS", "localhost,127.0.0.1,[::1]").split(",")
+        if h.strip()])
 
     # Analyzer
     work_dir: Path = field(default_factory=lambda: Path(

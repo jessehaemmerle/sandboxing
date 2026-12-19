@@ -26,8 +26,8 @@ from .clamav import Clamd
 from .config import Settings
 from .findings import all_findings, compute_verdict, finding, iter_nodes
 
-ARTIFACT_NAME = re.compile(r"^n\d{1,4}(-p\d{1,2}\.png|-body\.html)$")
-NODE_ID = re.compile(r"^n\d{1,4}$")
+ARTIFACT_NAME = re.compile(r"\An\d{1,4}(-p\d{1,2}\.png|-body\.html)\Z")
+NODE_ID = re.compile(r"\An\d{1,4}\Z")
 MAX_REPORT_BYTES = 30_000_000
 MAX_ARTIFACT_BYTES = 12_000_000
 MAX_ARTIFACTS_TOTAL = 120_000_000
@@ -61,10 +61,13 @@ def detect_isolation(settings: Settings) -> tuple[list[str], str]:
     global _isolation_cache
     if _isolation_cache is None:
         unshare = shutil.which("unshare")
-        if unshare and os.geteuid() == 0 and _works([unshare, "--net", "true"]):
-            _isolation_cache = ([unshare, "--net", "--"], "netns")
-        elif unshare and _works([unshare, "--user", "--map-root-user", "--net", "true"]):
-            _isolation_cache = ([unshare, "--user", "--map-root-user", "--net", "--"], "netns")
+        # --net: no network. --pid/--kill-child: when the job is killed, the
+        # kernel takes every process it started down with it.
+        flags = ["--net", "--pid", "--fork", "--kill-child"]
+        if unshare and os.geteuid() == 0 and _works([unshare, *flags, "true"]):
+            _isolation_cache = ([unshare, *flags, "--"], "netns")
+        elif unshare and _works([unshare, "--user", "--map-root-user", *flags, "true"]):
+            _isolation_cache = ([unshare, "--user", "--map-root-user", *flags, "--"], "netns")
         else:
             _isolation_cache = ([], "none")
     prefix, label = _isolation_cache
@@ -87,6 +90,35 @@ def _read_regular(path: Path, limit: int) -> bytes | None:
             return handle.read(limit + 1)[:limit]
     finally:
         os.close(fd)
+
+
+def _kill_session(session_id: int) -> None:
+    """Kill every process of the job's session.
+
+    Converters started by the job (LibreOffice, Poppler) run in process
+    groups of their own, so killing the job's group alone would leave a
+    hanging converter behind.
+    """
+    for _ in range(3):
+        victims = []
+        for entry in os.listdir("/proc"):
+            if not entry.isdigit():
+                continue
+            try:
+                with open(f"/proc/{entry}/stat", "rb") as handle:
+                    fields = handle.read().rsplit(b")", 1)[1].split()
+                if int(fields[3]) == session_id:  # field 6 of stat: session id
+                    victims.append(int(entry))
+            except (OSError, IndexError, ValueError):
+                continue
+        if not victims:
+            return
+        for pid in victims:
+            try:
+                os.kill(pid, signal.SIGKILL)
+            except (ProcessLookupError, PermissionError):
+                pass
+        time.sleep(0.05)
 
 
 def _run_job(input_path: Path, out_dir: Path, filename: str, settings: Settings) -> tuple[bool, str, str]:
@@ -112,10 +144,9 @@ def _run_job(input_path: Path, out_dir: Path, filename: str, settings: Settings)
     try:
         _, stderr = proc.communicate(timeout=settings.job_timeout)
     except subprocess.TimeoutExpired:
-        try:
-            os.killpg(proc.pid, signal.SIGKILL)
-        except ProcessLookupError:
-            pass
+        # The job is its own session leader and has not been reaped yet, so
+        # its pid still identifies the session unambiguously.
+        _kill_session(proc.pid)
         proc.communicate()
         return False, f"Zeitlimit von {settings.job_timeout} s überschritten", isolation
     if proc.returncode != 0:
@@ -248,7 +279,8 @@ def run_analysis(input_path: Path, filename: str, settings: Settings, clamd: Cla
         engines = report.setdefault("engines", {})
         engines["clamav"] = clam_status
         engines["isolation"] = isolation
-        incomplete = bool(report.get("truncated")) or not clam_status["available"] or job_failed
+        incomplete = (bool(report.get("truncated")) or job_failed
+                      or not clam_status["available"] or bool(clam_status.get("errors")))
         findings = all_findings(report["root"])
         report["findings"] = findings
         report["verdict"] = compute_verdict(findings, incomplete=incomplete)

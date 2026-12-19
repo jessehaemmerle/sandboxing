@@ -33,14 +33,41 @@ _OLE_MAGIC = b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1"
 _ONENOTE_MAGIC = bytes.fromhex("e4525c7b8cd8a74daeb15378d02996d3")
 _LNK_MAGIC = bytes.fromhex("4c00000001140200")
 
-_MAIL_HEADER = re.compile(
-    rb"^(received|from|to|subject|date|message-id|mime-version|return-path|"
-    rb"delivered-to|content-type|x-[\w-]+):",
-    re.IGNORECASE | re.MULTILINE,
-)
+_HEADER_LINE = re.compile(rb"^([!-9;-~]{1,70})[ \t]*:")
+# Headers that only make sense in an e-mail. Which header comes first is up to
+# the sender, so the whole header block is looked at, not just its first line.
+_MAIL_FIELDS = {
+    b"received", b"from", b"to", b"cc", b"subject", b"date", b"message-id", b"mime-version",
+    b"return-path", b"delivered-to", b"reply-to", b"sender", b"dkim-signature",
+    b"authentication-results", b"arc-seal", b"arc-message-signature",
+    b"arc-authentication-results", b"received-spf", b"content-type", b"x-mailer",
+}
 _HTML_HINT = re.compile(
-    rb"<\s*(!doctype\s+html|html|head|body|script|iframe|meta|form|div|table|a\s)", re.IGNORECASE
-)
+    rb"<\s*(!doctype\s+html|html|head|body|script|iframe|meta|form|div|table|a|p|img|span|style|"
+    rb"link|object|embed|input|button|center|font|h[1-6]|br|ul|svg)(?=[\s>/])", re.IGNORECASE)
+
+
+def looks_like_mail(data: bytes) -> bool:
+    """True if the data starts with an RFC 5322 header block."""
+    head = data[:65536].lstrip(b"\r\n\t ")
+    if head.startswith(b"From "):  # mbox separator line
+        head = head.split(b"\n", 1)[-1]
+    block = re.split(rb"\r?\n\r?\n", head, maxsplit=1)[0]
+    fields: set[bytes] = set()
+    lines = 0
+    for line in block.split(b"\n")[:400]:
+        if line[:1] in (b" ", b"\t"):  # folded continuation
+            continue
+        match = _HEADER_LINE.match(line)
+        if not match:
+            return False
+        lines += 1
+        fields.add(match.group(1).lower())
+    return lines >= 3 and len(fields & _MAIL_FIELDS) >= 2
+
+
+def looks_like_html(data: bytes) -> bool:
+    return bool(_HTML_HINT.search(data[:262144]))
 
 
 def _sniff_ole(data: bytes) -> FileType:
@@ -125,7 +152,7 @@ def sniff(data: bytes) -> FileType:
         return _ft("macho", "macOS-Programm (Mach-O)")
     if head[:4] == b"\xca\xfe\xba\xbe":
         return _ft("javaclass", "Java-Klasse oder macOS-Programm")
-    if b"%PDF-" in data[:1024]:
+    if head.startswith(b"%PDF-"):
         return _ft("pdf", "PDF-Dokument", "application/pdf")
     if head.startswith(b"{\\rt"):
         return _ft("rtf", "RTF-Dokument", "application/rtf")
@@ -171,21 +198,22 @@ def sniff(data: bytes) -> FileType:
         return _ft("bmp", "BMP-Bild", "image/bmp")
 
     text = _decode_head(data)
+    if looks_like_mail(text):
+        return _ft("eml", "E-Mail (.eml)", "message/rfc822")
+    if b"%PDF-" in data[:1024]:
+        # PDF readers accept leading junk before the header.
+        return _ft("pdf", "PDF-Dokument", "application/pdf")
     if not _looks_textual(text):
         return _ft("data", "Unbekannte Binärdaten")
     stripped = text.lstrip()
     lowered = stripped[:2048].lower()
     if b"<svg" in lowered:
         return _ft("svg", "SVG-Grafik", "image/svg+xml")
-    if lowered.startswith((b"<!doctype html", b"<html")) or (
-        _HTML_HINT.search(stripped[:4096]) and not _MAIL_HEADER.match(stripped)
-    ):
-        return _ft("html", "HTML-Dokument", "text/html")
-    header_names = {m.group(1).lower() for m in _MAIL_HEADER.finditer(text[:8192])}
-    if _MAIL_HEADER.match(stripped) and len(header_names) >= 3 and header_names & {b"from", b"received"}:
-        return _ft("eml", "E-Mail (.eml)", "message/rfc822")
-    if lowered.startswith(b"<?xml"):
+    if lowered.startswith(b"<?xml") and b"<html" not in lowered:
         return _ft("xml", "XML-Dokument", "text/xml")
+    if lowered.startswith((b"<!doctype html", b"<html")) or looks_like_html(
+            data if not data.startswith((b"\xff\xfe", b"\xfe\xff")) else text):
+        return _ft("html", "HTML-Dokument", "text/html")
     if stripped.startswith(b"#!"):
         return _ft("script", "Skript")
     return _ft("text", "Textdatei", "text/plain")
@@ -306,12 +334,20 @@ def name_findings(name: str, ftype: FileType) -> list[dict]:
         ))
 
     if not mismatch:
-        if kind in _ACTIVE_KINDS or (ext in EXECUTABLE_EXT - _MACRO_DOC_EXT and kind not in ("eml", "msg")):
+        if kind in _ACTIVE_KINDS or ext in EXECUTABLE_EXT - _MACRO_DOC_EXT:
             out.append(finding(
                 "high", "type.executable",
                 "Ausführbare Datei bzw. Skript als Anhang",
                 f"„{name}“ ({ftype.label}) würde beim Öffnen Code ausführen. "
                 "Seriöse Absender verschicken so etwas praktisch nie per E-Mail.",
+                [name],
+            ))
+        elif kind == "onenote" or ext == "one":
+            out.append(finding(
+                "high", "type.onenote",
+                "OneNote-Dokument als Anhang",
+                "OneNote-Dateien können beliebige Dateien und Skripte hinter einem Bild oder "
+                "einer Schaltfläche verstecken und werden deshalb gezielt für Angriffe verschickt.",
                 [name],
             ))
         elif kind in ("iso", "vhd") or ext in CONTAINER_EXT:

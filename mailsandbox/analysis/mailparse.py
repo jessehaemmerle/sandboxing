@@ -86,6 +86,11 @@ def _decode_text(part: EmailMessage) -> str:
 
 
 def parse_eml(data: bytes) -> ParsedMail:
+    # Lenient readers skip blank lines before the headers; a strict parser
+    # would take everything after them for body text and find no attachments.
+    data = data.lstrip(b"\r\n\t ")
+    if data.startswith(b"From "):  # mbox separator
+        data = data.split(b"\n", 1)[-1]
     msg = email.message_from_bytes(data, policy=email.policy.default)
     mail = ParsedMail(headers=_headers_from_message(msg))
     header_end = re.search(rb"\r?\n\r?\n", data)
@@ -106,10 +111,10 @@ def parse_eml(data: bytes) -> ParsedMail:
             except Exception:
                 blob = b""
             counter += 1
-            mail.parts.append(MailPart(
-                name=part.get_filename() or f"weitergeleitete-nachricht-{counter}.eml",
-                data=blob, content_type=ctype,
-            ))
+            name = part.get_filename() or f"weitergeleitete-nachricht-{counter}.eml"
+            if not name.lower().endswith(".eml"):
+                name += ".eml"
+            mail.parts.append(MailPart(name=name, data=blob, content_type=ctype))
             return
         if part.is_multipart():
             for sub in part.iter_parts():

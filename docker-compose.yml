@@ -24,6 +24,7 @@ services:
       ANALYZER_URL: http://analyzer:8081
       SANDBOX_USER: ${SANDBOX_USER:-sandbox}
       SANDBOX_PASSWORD: ${SANDBOX_PASSWORD:-}
+      ALLOWED_HOSTS: ${SANDBOX_ALLOWED_HOSTS:-localhost,127.0.0.1}
       MAX_UPLOAD_MB: ${MAX_UPLOAD_MB:-50}
       RETENTION_HOURS: ${RETENTION_HOURS:-72}
     volumes:

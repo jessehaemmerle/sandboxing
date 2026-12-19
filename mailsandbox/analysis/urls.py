@@ -5,11 +5,12 @@ from __future__ import annotations
 import ipaddress
 import re
 from html.parser import HTMLParser
-from urllib.parse import urlsplit
+from urllib.parse import urljoin, urlsplit
 
 from ..findings import finding
 
-MAX_LINKS = 300
+MAX_LINKS = 300        # links kept for display
+MAX_ASSESSED = 20_000  # links actually judged
 
 _URL_IN_TEXT = re.compile(r"""(?i)\b((?:https?|ftp)://[^\s<>"'\]\)]+|www\.[^\s<>"'\]\)]+)""")
 _DOMAIN_IN_TEXT = re.compile(r"(?i)\b((?:[a-z0-9-]+\.)+[a-z]{2,})\b")
@@ -61,12 +62,15 @@ class _LinkParser(HTMLParser):
         self.remote_images: list[str] = []
         self.active_tags: set[str] = set()
         self.meta_refresh: list[str] = []
+        self.base = ""
         self._open_link: dict | None = None
         self._open_form: dict | None = None
 
     def handle_starttag(self, tag, attrs):
         a = {k.lower(): (v or "") for k, v in attrs}
-        if tag == "a" and a.get("href"):
+        if tag == "base" and a.get("href") and not self.base:
+            self.base = a["href"].strip()
+        elif tag == "a" and a.get("href"):
             self._open_link = {"url": a["href"].strip(), "text": ""}
             self.links.append(self._open_link)
         elif tag == "area" and a.get("href"):
@@ -106,8 +110,12 @@ def parse_html(html: str) -> _LinkParser:
         parser.close()
     except Exception:
         pass  # keep whatever was collected before the parser gave up
+    base = normalize_url(parser.base) if parser.base else ""
     for link in parser.links:
         link["text"] = " ".join(link["text"].split())
+        if base and not re.match(r"(?i)^[a-z][a-z0-9+.-]*:", link["url"].strip()):
+            # Relative link: the browser resolves it against <base href>.
+            link["url"] = urljoin(base, link["url"].strip())
     return parser
 
 
@@ -140,18 +148,43 @@ def _host_flags(host: str) -> list[str]:
     return flags
 
 
+_SPECIAL_SCHEME = re.compile(r"(?i)^(https?|ftp):[/\\]*")
+
+
+def normalize_url(url: str) -> str:
+    """Read a URL the way a browser does (WHATWG URL rules), not the way the RFC does.
+
+    Browsers drop tabs/newlines, treat "\\" as "/", and accept any number of
+    slashes after http: – so "http:\\\\1.2.3.4\\x", "http:/1.2.3.4/x" and
+    "https:1.2.3.4/x" all reach 1.2.3.4.
+    """
+    url = re.sub(r"[\t\r\n]", "", url).strip(" \x00\x0b\x0c")
+    if url.startswith(("//", "\\\\")):
+        url = "http:" + url
+    match = _SPECIAL_SCHEME.match(url)
+    if match:
+        rest = url[match.end():]
+        authority, sep, tail = re.match(r"([^/\\?#]*)([/\\?#]?)(.*)", rest, re.DOTALL).groups()
+        if sep == "\\":
+            sep = "/"
+        url = f"{match.group(1).lower()}://{authority}{sep}{tail}"
+    return url
+
+
 def assess_link(link: dict) -> dict:
     """Annotate one link with flags; returns a display-safe record."""
-    url = link["url"]
+    url = normalize_url(link["url"])
     text = link.get("text", "")
     flags: list[str] = []
     host = ""
     try:
-        parts = urlsplit(url if "://" in url or ":" in url[:12] else "http://" + url)
+        parts = urlsplit(url if re.match(r"(?i)^[a-z][a-z0-9+.-]*:", url) else "http://" + url)
         scheme = parts.scheme.lower()
-        host = (parts.hostname or "").lower()
+        host = (parts.hostname or "").lower().rstrip(".")
         if scheme in _DANGEROUS_SCHEMES:
             flags.append("dangerous-scheme")
+        if scheme in ("http", "https", "ftp") and not host:
+            flags.append("malformed")
         if scheme in ("http", "https", "ftp", ""):
             if parts.username is not None or "@" in parts.netloc:
                 flags.append("userinfo")
@@ -219,13 +252,25 @@ _FLAG_FINDINGS = {
         "Das tatsächliche Ziel ist erst nach dem Aufruf sichtbar.",
     ),
     "odd-port": ("low", "Link verwendet einen ungewöhnlichen Port", ""),
-    "malformed": ("low", "Fehlerhaft aufgebauter Link", ""),
+    "malformed": (
+        "medium", "Ungewöhnlich aufgebauter Link",
+        "Die Adresse ist so geschrieben, dass Prüfprogramme und Browser sie "
+        "unterschiedlich lesen könnten – das eigentliche Ziel ist nicht sicher bestimmbar.",
+    ),
 }
 
 
 def assess_links(raw_links: list[dict]) -> tuple[list[dict], list[dict]]:
-    """Return (display records, findings) for a list of {"url", "text"} links."""
-    records, seen = [], set()
+    """Return (display records, findings) for a list of {"url", "text"} links.
+
+    Every link is judged; only the list kept for display is capped, and
+    flagged links are kept first – padding a mail with harmless links must
+    not push the dangerous one out of sight.
+    """
+    flagged: list[dict] = []
+    plain: list[dict] = []
+    seen: set[tuple[str, str]] = set()
+    total = unjudged = 0
     for link in raw_links:
         url = link.get("url", "")
         if not url or url.startswith("#") or url.lower().startswith(("mailto:", "tel:", "cid:")):
@@ -234,13 +279,19 @@ def assess_links(raw_links: list[dict]) -> tuple[list[dict], list[dict]]:
         if key in seen:
             continue
         seen.add(key)
-        records.append(assess_link(link))
-        if len(records) >= MAX_LINKS:
-            break
+        total += 1
+        if total > MAX_ASSESSED:
+            unjudged += 1
+            continue
+        record = assess_link(link)
+        if record["flags"]:
+            flagged.append(record)
+        elif len(plain) < MAX_LINKS:
+            plain.append(record)
 
     findings = []
     for flag, (severity, title, detail) in _FLAG_FINDINGS.items():
-        hits = [r for r in records if flag in r["flags"]]
+        hits = [r for r in flagged if flag in r["flags"]]
         if not hits:
             continue
         evidence = [
@@ -250,4 +301,11 @@ def assess_links(raw_links: list[dict]) -> tuple[list[dict], list[dict]]:
         if len(hits) > 6:
             evidence.append(f"… und {len(hits) - 6} weitere")
         findings.append(finding(severity, f"link.{flag}", title, detail, evidence))
+    if unjudged:
+        findings.append(finding(
+            "medium", "link.too-many",
+            f"Extrem viele Links – {unjudged} wurden nicht geprüft",
+            "Eine solche Menge an Links ist für eine echte Nachricht untypisch.",
+        ))
+    records = (flagged[:MAX_LINKS] + plain)[:MAX_LINKS]
     return records, findings

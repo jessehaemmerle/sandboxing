@@ -66,8 +66,16 @@ Wichtig: verdächtige Anhänge vorher **nicht** öffnen – nur speichern.
 | 🟢 **Keine Bedrohung gefunden** | nichts Auffälliges | sonst |
 
 Jeder Befund nennt die betroffene Datei, eine Erklärung in Klartext und den
-Beleg. Bricht eine Analyse ab (Absturz, Zeit-/Speicherlimit), gilt die Datei
-automatisch als verdächtig.
+Beleg. Zwei Grundsätze gelten durchgehend:
+
+- **Ungeprüftes ist nie „sauber“.** Was nicht entpackt oder gelesen werden
+  konnte (zu viele oder zu große Archiv-Einträge, exotische Packverfahren,
+  Verschlüsselung, Scanner-Fehler), wird gemeldet und macht das Ergebnis
+  unvollständig. Bricht eine Analyse ab, gilt die Datei als verdächtig.
+- **Eine Datei wird nicht nur auf eine Art gelesen.** Geprüft wird, was der
+  Inhalt tatsächlich ist, was die Dateiendung behauptet und was zusätzlich
+  darin steckt (z. B. ein an ein Bild angehängtes Archiv) – der Absender kann
+  die Prüfung nicht durch einen geschickt gewählten Dateianfang umlenken.
 
 ## Wie die Sandbox funktioniert
 
@@ -101,7 +109,11 @@ automatisch als verdächtig.
   Zielseite – bewusst, damit der Absender keine Rückmeldung erhält.
 - RAR-, 7z-, CAB- und ISO-Archive prüft nur der Virenscanner als Ganzes; ihre
   Inhalte werden nicht einzeln aufgelistet. Verschlüsselte Archive und Dokumente
-  sind für jeden Scanner undurchsichtig und werden deshalb als Warnung gemeldet.
+  sind für jeden Scanner undurchsichtig. Beides wird als Warnung gemeldet und
+  nie als „Keine Bedrohung gefunden“ ausgegeben.
+- Die Link-Ziele in der entschärften Ansicht dienen der Orientierung;
+  maßgeblich ist die Liste im Reiter **Links**, denn was innerhalb der Mail
+  angezeigt wird, bestimmt letztlich der Absender.
 - In `.msg`-Dateien eingebettete weitere Outlook-Nachrichten werden nicht entpackt.
 - Die Isolation beruht auf Linux-Containern. Für höhere Ansprüche lässt sich der
   Analyzer mit gVisor betreiben (`runtime: runsc` in `docker-compose.yml`).
@@ -116,12 +128,15 @@ Werte in `.env` setzen (Vorlage: `.env.example`).
 | `SANDBOX_USER` | `sandbox` | Benutzername dazu |
 | `SANDBOX_BIND` | `127.0.0.1` | Adresse, an der die Oberfläche lauscht |
 | `SANDBOX_PORT` | `8080` | Port |
+| `SANDBOX_ALLOWED_HOSTS` | `localhost,127.0.0.1` | Hostnamen, unter denen die Oberfläche aufgerufen werden darf (Schutz gegen DNS-Rebinding) |
 | `MAX_UPLOAD_MB` | `50` | maximale Dateigröße |
 | `RETENTION_HOURS` | `72` | Analysen werden danach automatisch gelöscht (`0` = nie) |
 
 **Betrieb im Netzwerk:** Standardmäßig ist die Oberfläche nur vom selben Rechner
-erreichbar. Für mehrere Nutzer einen Reverse-Proxy mit TLS davorsetzen und
-`SANDBOX_PASSWORD` setzen – die Berichte enthalten Inhalte privater E-Mails.
+erreichbar. Für mehrere Nutzer einen Reverse-Proxy mit TLS davorsetzen,
+`SANDBOX_PASSWORD` setzen und den öffentlichen Hostnamen in
+`SANDBOX_ALLOWED_HOSTS` eintragen – die Berichte enthalten Inhalte privater
+E-Mails.
 
 **Eigene YARA-Regeln:** `*.yar`-Dateien in ein Verzeichnis `rules/` legen und die
 beiden auskommentierten Zeilen beim Dienst `analyzer` in `docker-compose.yml`

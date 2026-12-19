@@ -22,7 +22,7 @@ from pathlib import Path
 
 from ..findings import finding
 from . import archives, documents, mailchecks, render, urls
-from .filetype import name_findings, sniff
+from .filetype import extension, name_findings, sniff
 from .htmlsafe import sanitize_mail_html
 from .mailparse import parse_eml, parse_msg
 from .yarascan import YaraScanner
@@ -32,6 +32,12 @@ _OOXML_KINDS = {"docx", "xlsx", "pptx", "ooxml"}
 _OLE_DOC_KINDS = {"doc", "xls", "ppt"}
 _ZIP_KINDS = {"zip", "jar", "apk"}
 _TEXT_KINDS = {"text", "xml", "svg", "script", "html"}
+# Findings that mean "part of this file was not examined". They make the whole
+# report incomplete, so it can never be shown as plain "clean".
+INCOMPLETE_CODES = {
+    "archive.unchecked", "archive.bomb", "archive.not-unpacked", "archive.encrypted",
+    "office.encrypted", "pdf.too-large", "link.too-many", "analysis.limit", "analysis.too-deep",
+}
 _PASSWORD_HINT = re.compile(r"(?i)\b(passwor[dt]|kennwort|pass\s*code|pwd|pw)\b\s*[:=]?\s*\S+")
 
 
@@ -100,7 +106,10 @@ def analyze_file(ctx: Context, data: bytes, name: str, origin: str = "upload", d
     node["findings"] += ctx.yara.scan(data)
     try:
         _dispatch(ctx, node, data, depth)
+        if any(f["code"] in INCOMPLETE_CODES for f in node["findings"]):
+            ctx.truncated = True
     except Exception as exc:
+        ctx.truncated = True
         # A parser choking on a file is itself a signal, and must never hide
         # the rest of the report.
         node["findings"].append(finding(
@@ -169,69 +178,195 @@ def _apply_document(ctx: Context, node: dict, result: tuple[list[dict], dict], d
     _add_children(ctx, node, extras.get("children", []), "embedded", depth)
 
 
-def _dispatch(ctx: Context, node: dict, data: bytes, depth: int) -> None:
+def _text_of(data: bytes, limit: int = 2_000_000) -> str:
+    head = data[:limit]
+    if head.startswith((b"\xff\xfe", b"\xfe\xff")):
+        return head.decode("utf-16", "replace")
+    return head.decode("utf-8", "replace")
+
+
+# -- one handler per family of formats ----------------------------------------
+
+def _h_mail(ctx, node, data, depth, primary):
+    _analyze_mail(ctx, node, data, node["type"]["kind"] if primary else "eml", depth)
+
+
+def _h_ooxml(ctx, node, data, depth, primary):
+    _apply_document(ctx, node, documents.analyze_ooxml(data, node["name"]), depth)
+    if primary:
+        kind = node["type"]["kind"]
+        _render(ctx, node, render.render_office, data, kind if kind != "ooxml" else "docx",
+                ctx.work, ctx.artifacts, node["id"])
+
+
+def _h_ole(ctx, node, data, depth, primary):
+    _apply_document(ctx, node, documents.analyze_ole(data, node["name"]), depth)
+    if primary and node["type"]["kind"] in _OLE_DOC_KINDS:
+        _render(ctx, node, render.render_office, data, node["type"]["kind"], ctx.work, ctx.artifacts, node["id"])
+    else:
+        _set_text(node, render.hexdump(data), "Hex-Ansicht (Dateianfang)")
+
+
+def _h_rtf(ctx, node, data, depth, primary):
+    _apply_document(ctx, node, documents.analyze_rtf(data, node["name"]), depth)
+    if primary:
+        _render(ctx, node, render.render_office, data, "rtf", ctx.work, ctx.artifacts, node["id"])
+
+
+def _h_odf(ctx, node, data, depth, primary):
+    if primary:
+        _render(ctx, node, render.render_office, data, "odf", ctx.work, ctx.artifacts, node["id"])
+
+
+def _h_pdf(ctx, node, data, depth, primary):
+    _apply_document(ctx, node, documents.analyze_pdf(data, node["name"]), depth)
+    if primary:
+        _render(ctx, node, render.render_pdf, data, ctx.work, ctx.artifacts, node["id"])
+
+
+def _archive_budget(ctx) -> int:
+    return max(0, min(archives.MAX_ARCHIVE_BYTES, ctx.limits.max_total_bytes - ctx.total_bytes))
+
+
+def _h_zip(ctx, node, data, depth, primary):
+    findings, members = archives.unpack_zip(data, _archive_budget(ctx))
+    if not primary:
+        # Only reached for polyglots / mislabelled files: a broken-archive note
+        # would just be noise there.
+        findings = [f for f in findings if f["code"] != "archive.broken"]
+    node["findings"] += findings
+    _add_children(ctx, node, members, "archive", depth)
+
+
+def _h_gzip(ctx, node, data, depth, primary):
+    findings, members = archives.unpack_gzip(data, node["name"], _archive_budget(ctx))
+    node["findings"] += findings
+    _add_children(ctx, node, members, "archive", depth)
+
+
+def _h_tar(ctx, node, data, depth, primary):
+    findings, members = archives.unpack_tar(data, _archive_budget(ctx))
+    node["findings"] += findings
+    _add_children(ctx, node, members, "archive", depth)
+
+
+def _h_opaque(ctx, node, data, depth, primary):
+    node["findings"].append(archives.opaque_finding(node["type"]["label"]))
+    _set_text(node, render.hexdump(data), "Hex-Ansicht (Dateianfang)")
+
+
+def _h_image(ctx, node, data, depth, primary):
+    _render(ctx, node, render.render_image, data, ctx.artifacts, node["id"])
+    if ctx.allow_render and not node["preview"]["pages"] and node["preview"]["note"].startswith("Für"):
+        node["findings"].append(finding(
+            "low", "image.undecodable", "Bild ließ sich nicht dekodieren",
+            "Die Datei ist beschädigt oder kein echtes Bild.",
+        ))
+
+
+def _h_html(ctx, node, data, depth, primary):
+    parsed = urls.parse_html(_text_of(data))
+    records, link_findings = urls.assess_links(parsed.links)
+    node["links"] = records
+    node["findings"] += link_findings
+    if node["origin"] != "upload":
+        node["findings"].append(finding(
+            "medium", "html.attachment", "HTML-Datei als Anhang",
+            "Angehängte HTML-Dateien öffnen sich im Browser und werden sehr häufig für "
+            "gefälschte Anmeldeseiten benutzt. Hier wird nur der Quelltext gezeigt.",
+        ))
+    if parsed.active_tags or parsed.meta_refresh or any(f["password"] for f in parsed.forms):
+        node["findings"].append(finding(
+            "medium", "html.active",
+            "HTML-Datei enthält Skripte, Weiterleitungen oder ein Passwortfeld",
+            "Beim Öffnen im Browser würde die Datei Code ausführen, weiterleiten oder "
+            "Zugangsdaten abfragen.",
+            sorted(parsed.active_tags) + parsed.meta_refresh[:1]
+            + (["Passwortfeld"] if any(f["password"] for f in parsed.forms) else []),
+        ))
+    _set_text(node, render.text_preview(data), "Quelltext (wird nicht ausgeführt)")
+
+
+def _h_text(ctx, node, data, depth, primary):
+    _set_text(node, render.text_preview(data), "Textinhalt")
+
+
+def _h_binary(ctx, node, data, depth, primary):
+    _set_text(node, render.hexdump(data), "Hex-Ansicht (Dateianfang)")
+
+
+_HANDLERS = {
+    "mail": _h_mail, "ooxml": _h_ooxml, "ole": _h_ole, "rtf": _h_rtf, "odf": _h_odf,
+    "pdf": _h_pdf, "zip": _h_zip, "gzip": _h_gzip, "tar": _h_tar, "opaque": _h_opaque,
+    "image": _h_image, "html": _h_html, "text": _h_text, "binary": _h_binary,
+}
+_FAMILY_OF_KIND = {
+    "eml": "mail", "msg": "mail", "ole": "ole", "rtf": "rtf", "odf": "odf", "pdf": "pdf",
+    "gzip": "gzip", "tar": "tar", "html": "html", "empty": "",
+    **dict.fromkeys(_OOXML_KINDS, "ooxml"), **dict.fromkeys(_OLE_DOC_KINDS, "ole"),
+    **dict.fromkeys(_ZIP_KINDS, "zip"), **dict.fromkeys(archives.OPAQUE_KINDS, "opaque"),
+    **dict.fromkeys(_IMAGE_KINDS, "image"), **dict.fromkeys(("text", "xml", "svg", "script"), "text"),
+}
+# What a file *claims* to be. The program that opens it on the victim's
+# machine is chosen by the extension, so that reading is analysed as well.
+_FAMILY_OF_EXT = {
+    "eml": "mail", "htm": "html", "html": "html", "xhtml": "html", "shtml": "html", "hta": "html",
+    "svg": "html", "pdf": "pdf", "zip": "zip", "jar": "zip", "rtf": "rtf",
+    **dict.fromkeys(("docx", "docm", "dotx", "dotm", "xlsx", "xlsm", "xltm", "xlsb", "pptx", "pptm", "ppsx"), "ooxml"),
+    **dict.fromkeys(("doc", "dot", "xls", "xlt", "ppt", "pps"), "ole"),
+}
+_ACTIVE_MARKUP = re.compile(rb"<\s*(script|form|iframe|object|embed|meta|base|a\s|img\s|svg)|\bon[a-z]{3,20}\s*=", re.IGNORECASE)
+
+
+def _ends_with_zip(data: bytes) -> bool:
+    """True if the file ends exactly with a ZIP end record – i.e. archive
+    tools would open the whole file as a ZIP, whatever it starts with."""
+    tail = data[-66_000:]
+    pos = tail.rfind(b"PK\x05\x06")
+    if pos == -1 or pos + 22 > len(tail):
+        return False
+    comment_length = int.from_bytes(tail[pos + 20:pos + 22], "little")
+    return pos + 22 + comment_length == len(tail)
+
+
+def _families(node: dict, data: bytes) -> list[str]:
+    """Primary family (by content) plus every other way the file could be read.
+
+    A file can be valid in several formats at once ("polyglot"), and content
+    sniffing can be steered by the sender. So nothing is decided by a single
+    guess: the content type, the claimed extension and tell-tale structures
+    inside the data each add their own analysis.
+    """
     kind = node["type"]["kind"]
-    name = node["name"]
-    out = ctx.artifacts
+    primary = _FAMILY_OF_KIND.get(kind, "binary")
+    families = [primary] if primary else []
+    claimed = _FAMILY_OF_EXT.get(extension(node["name"]))
+    if claimed and (claimed != "ole" or data[:8] == b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1"):
+        families.append(claimed)
+    if b"%PDF-" in data[:1024]:
+        families.append("pdf")
+    if primary not in ("zip", "ooxml", "odf") and _ends_with_zip(data):
+        families.append("zip")   # e.g. a program or picture with an archive appended
+    if primary == "text" and node["type"]["kind"] != "xml" and _ACTIVE_MARKUP.search(data[:2_000_000]):
+        families.append("html")
+    seen: list[str] = []
+    for family in families:
+        if family not in seen:
+            seen.append(family)
+    return seen
 
-    if kind in ("eml", "msg"):
-        _analyze_mail(ctx, node, data, kind, depth)
-    elif kind in _OOXML_KINDS:
-        _apply_document(ctx, node, documents.analyze_ooxml(data, name), depth)
-        _render(ctx, node, render.render_office, data, kind if kind != "ooxml" else "docx", ctx.work, out, node["id"])
-    elif kind in _OLE_DOC_KINDS:
-        _apply_document(ctx, node, documents.analyze_ole(data, name), depth)
-        _render(ctx, node, render.render_office, data, kind, ctx.work, out, node["id"])
-    elif kind == "ole":
-        _apply_document(ctx, node, documents.analyze_ole(data, name), depth)
-        _set_text(node, render.hexdump(data), "Hex-Ansicht (Dateianfang)")
-    elif kind == "rtf":
-        _apply_document(ctx, node, documents.analyze_rtf(data, name), depth)
-        _render(ctx, node, render.render_office, data, kind, ctx.work, out, node["id"])
-    elif kind == "odf":
-        _render(ctx, node, render.render_office, data, kind, ctx.work, out, node["id"])
-    elif kind == "pdf":
-        _apply_document(ctx, node, documents.analyze_pdf(data, name), depth)
-        _render(ctx, node, render.render_pdf, data, ctx.work, out, node["id"])
-    elif kind in _ZIP_KINDS:
-        findings, members = archives.unpack_zip(data)
-        node["findings"] += findings
-        _add_children(ctx, node, members, "archive", depth)
-    elif kind == "gzip":
-        findings, members = archives.unpack_gzip(data, name)
-        node["findings"] += findings
-        _add_children(ctx, node, members, "archive", depth)
-    elif kind == "tar":
-        findings, members = archives.unpack_tar(data)
-        node["findings"] += findings
-        _add_children(ctx, node, members, "archive", depth)
-    elif kind in archives.OPAQUE_KINDS:
-        node["findings"].append(archives.opaque_finding(node["type"]["label"]))
-        _set_text(node, render.hexdump(data), "Hex-Ansicht (Dateianfang)")
-    elif kind in _IMAGE_KINDS:
-        _render(ctx, node, render.render_image, data, out, node["id"])
-        if ctx.allow_render and not node["preview"]["pages"] and node["preview"]["note"].startswith("Für"):
-            node["findings"].append(finding(
-                "low", "image.undecodable", "Bild ließ sich nicht dekodieren",
-                "Die Datei ist beschädigt oder kein echtes Bild.",
-            ))
-    elif kind == "html":
-        parsed = urls.parse_html(data[:2_000_000].decode("utf-8", "replace"))
-        records, link_findings = urls.assess_links(parsed.links)
-        node["links"] = records
-        node["findings"] += link_findings
-        if node["origin"] != "upload":
-            node["findings"].append(finding(
-                "medium", "html.attachment", "HTML-Datei als Anhang",
-                "Angehängte HTML-Dateien öffnen sich im Browser und werden sehr häufig für "
-                "gefälschte Anmeldeseiten benutzt. Hier wird nur der Quelltext gezeigt.",
-            ))
-        _set_text(node, render.text_preview(data), "Quelltext (wird nicht ausgeführt)")
-    elif kind in _TEXT_KINDS:
-        _set_text(node, render.text_preview(data), "Textinhalt")
-    elif kind != "empty":
-        _set_text(node, render.hexdump(data), "Hex-Ansicht (Dateianfang)")
 
+def _dispatch(ctx: Context, node: dict, data: bytes, depth: int) -> None:
+    families = _families(node, data)
+    for index, family in enumerate(families):
+        try:
+            _HANDLERS[family](ctx, node, data, depth, index == 0)
+        except Exception as exc:
+            if index == 0:
+                raise
+            node["findings"].append(finding(
+                "low", "analysis.secondary-error",
+                "Zusatzprüfung abgebrochen", f"{family}: {type(exc).__name__}"))
 
 def _data_uri(path: Path, budget: list[int]) -> str:
     try:
@@ -292,8 +427,7 @@ def _analyze_mail(ctx: Context, node: dict, data: bytes, kind: str, depth: int) 
         child["name"] for child in node["children"]
         if any(f["code"] in ("archive.encrypted", "office.encrypted") for f in child["findings"])
     ]
-    body_plain = mail.text or re.sub(r"<[^>]+>", " ", mail.html)
-    hint = _PASSWORD_HINT.search(body_plain) if locked else None
+    hint = (_PASSWORD_HINT.search(mail.text) or _PASSWORD_HINT.search(mail.html)) if locked else None
     if hint:
         node["findings"].append(finding(
             "high", "mail.password-in-body",

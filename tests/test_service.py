@@ -212,3 +212,91 @@ def test_old_analyses_are_purged(client, settings):
     store._execute("UPDATE analyses SET created_at = created_at - ?", (settings.retention_hours * 3600 + 60,))
     assert client.get("/api/analyses").json() == []
     assert not (settings.data_dir / "artifacts" / analysis_id).exists()
+
+
+# -- findings of the independent review ----------------------------------------
+
+def test_unknown_host_header_is_refused(client):
+    """DNS rebinding: a foreign host name pointing at us must not get data."""
+    for path in ("/", "/api/analyses", "/api/health"):
+        assert client.get(path, headers={"Host": "attacker.example:8080"}).status_code == 421
+    assert client.delete("/api/analyses/" + "0" * 32, headers={**HEADERS, "Host": "attacker.example"}).status_code == 421
+    assert client.get("/api/analyses", headers={"Host": "testserver:8080"}).status_code == 200
+
+
+def test_scanner_errors_make_the_result_incomplete(tmp_path, settings, fake_clamd, monkeypatch):
+    monkeypatch.setattr(Clamd, "scan_file", lambda self, path: ("error", "size limit exceeded"))
+    sample = tmp_path / "mail.eml"
+    sample.write_bytes(clean_mail())
+    report = run_analysis(sample, "mail.eml", settings, Clamd(*fake_clamd)).report
+    assert report["engines"]["clamav"]["errors"] >= 1
+    assert report["verdict"]["incomplete"] is True and report["verdict"]["level"] == "notice"
+
+
+def test_delete_while_running_leaves_nothing_behind(settings):
+    import threading
+
+    from mailsandbox.runner import AnalysisResult
+
+    release = threading.Event()
+
+    class SlowBackend:
+        def analyze(self, path, filename):
+            release.wait(10)
+            return AnalysisResult({"root": {}, "verdict": {"level": "clean"}}, {"n1-body.html": b"<p>x</p>"})
+
+        def health(self):
+            return {}
+
+    with TestClient(create_app(settings, SlowBackend())) as client:
+        analysis_id = client.post("/api/analyses", content=b"x", headers=HEADERS).json()["id"]
+        assert client.delete(f"/api/analyses/{analysis_id}", headers=HEADERS).status_code == 204
+        release.set()
+        time.sleep(0.5)
+        assert not (settings.data_dir / "artifacts" / analysis_id).exists()
+        assert client.get("/api/analyses").json() == []
+
+
+@pytest.mark.skipif(not shutil.which("pdftoppm"), reason="poppler not installed")
+@pytest.mark.parametrize("mode", ["namespace", "container"])
+def test_hanging_converter_does_not_outlive_the_job(tmp_path, settings, monkeypatch, mode):
+    import os
+
+    from mailsandbox import runner
+
+    if mode == "container":
+        # As in Docker: no namespaces of our own, the surrounding container is
+        # the isolation. Cleanup then rests on the session kill alone.
+        monkeypatch.setattr(runner, "_isolation_cache", ([], "none"))
+        settings.network_isolated = True
+    elif runner.detect_isolation(settings)[1] != "netns":
+        pytest.skip("no namespace isolation available on this machine")
+    duration = str(700_000 + time.time_ns() % 100_000)  # unique, so we can find the process
+    fakebin = tmp_path / "bin"
+    fakebin.mkdir()
+    script = fakebin / "pdftoppm"
+    script.write_text(f"#!/bin/sh\nexec sleep {duration}\n")
+    script.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{fakebin}:{os.environ['PATH']}")
+    settings.job_timeout = 3
+    sample = tmp_path / "a.pdf"
+    sample.write_bytes(b"%PDF-1.4\n%%EOF")
+    report = run_analysis(sample, "a.pdf", settings).report
+    assert "analysis.failed" in {f["code"] for f in report["findings"]}
+
+    def survivors():
+        found = []
+        for entry in os.listdir("/proc"):
+            if entry.isdigit():
+                try:
+                    cmdline = open(f"/proc/{entry}/cmdline", "rb").read()
+                except OSError:
+                    continue
+                if duration.encode() in cmdline:
+                    found.append(cmdline)
+        return found
+
+    deadline = time.time() + 3
+    while survivors() and time.time() < deadline:
+        time.sleep(0.1)
+    assert survivors() == []

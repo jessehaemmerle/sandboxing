@@ -27,7 +27,10 @@ _OFFICE_SUFFIX = {
 
 
 def _run(cmd: list[str], cwd: Path, timeout: int) -> bool:
-    """Run a converter in its own process group and kill the whole group on timeout."""
+    """Run a converter in its own process group and kill that group on timeout.
+
+    It deliberately stays in the job's session: if the job itself is killed,
+    the runner ends everything in that session."""
     env = {
         "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
         "HOME": str(cwd),
@@ -37,7 +40,7 @@ def _run(cmd: list[str], cwd: Path, timeout: int) -> bool:
     try:
         proc = subprocess.Popen(
             cmd, cwd=cwd, env=env, stdin=subprocess.DEVNULL,
-            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True,
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, process_group=0,
         )
     except OSError:
         return False

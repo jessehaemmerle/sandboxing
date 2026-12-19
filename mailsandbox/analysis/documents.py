@@ -100,29 +100,62 @@ def _macro_findings(data: bytes, name: str) -> tuple[list[dict], dict]:
 # Office: OOXML container (docx/xlsx/pptx)
 # --------------------------------------------------------------------------
 
-_EXTERNAL_REL = re.compile(
-    rb"<Relationship\b[^>]*?TargetMode\s*=\s*[\"']External[\"'][^>]*>", re.IGNORECASE | re.DOTALL)
-_REL_TYPE = re.compile(rb"Type\s*=\s*[\"']([^\"']+)[\"']", re.IGNORECASE)
-_REL_TARGET = re.compile(rb"Target\s*=\s*[\"']([^\"']+)[\"']", re.IGNORECASE)
+_REL_TYPE = re.compile(rb"\bType\s*=\s*[\"']([^\"']+)[\"']", re.IGNORECASE)
+_REL_TARGET = re.compile(rb"\bTarget\s*=\s*[\"']([^\"']+)[\"']", re.IGNORECASE)
+_REL_EXTERNAL = re.compile(rb"\bTargetMode\s*=\s*[\"']External[\"']", re.IGNORECASE)
+_INSTR_ATTR = re.compile(rb"\binstr\s*=\s*(?:\"([^\"]*)\"|'([^']*)')", re.IGNORECASE)
 # Relationship types that make Office fetch and process remote content on open.
 _REMOTE_LOAD_TYPES = ("attachedtemplate", "oleobject", "frame", "subdocument", "externallinkpath")
-# Word field codes live in <w:instrText> runs (often split across several runs
-# to dodge scanners) or in the instr attribute of <w:fldSimple>.
-_INSTR_TEXT = re.compile(rb"<w:instrText[^>]*>([^<]*)</w:instrText>", re.IGNORECASE)
-_FLD_SIMPLE = re.compile(rb"<w:fldSimple[^>]*\bw:instr\s*=\s*\"([^\"]*)\"", re.IGNORECASE)
 _DDE = re.compile(r"\bDDE(AUTO)?\b.{0,200}", re.IGNORECASE | re.DOTALL)
+_MAX_TAG = 16_384
+
+
+def _iter_elements(xml: bytes, local_name: bytes):
+    """Yield (start tag, text up to the next tag) for elements with this local
+    name, whatever namespace prefix they use. Plain `find` calls keep this
+    linear in the input size – hostile XML must not be able to stall us."""
+    pos = 0
+    while True:
+        hit = xml.find(local_name, pos)
+        if hit == -1:
+            return
+        pos = hit + len(local_name)
+        lt = xml.rfind(b"<", max(0, hit - 64), hit)
+        if lt == -1 or xml[lt + 1:lt + 2] == b"/":
+            continue
+        prefix = xml[lt + 1:hit]
+        if prefix and not (prefix.endswith(b":") and prefix[:-1].replace(b"_", b"").isalnum()):
+            continue
+        if xml[pos:pos + 1] not in (b" ", b">", b"/", b"\t", b"\r", b"\n"):
+            continue
+        gt = xml.find(b">", pos, lt + _MAX_TAG)
+        if gt == -1:
+            continue
+        next_lt = xml.find(b"<", gt + 1, gt + 1 + _MAX_TAG)
+        yield xml[lt:gt + 1], xml[gt + 1:next_lt if next_lt != -1 else gt + 1 + _MAX_TAG]
+        pos = gt + 1
 
 
 def _find_dde(xml: bytes) -> str:
-    """Return the DDE field instruction found in an OOXML part, or ''."""
-    if b"<ddeLink" in xml or b":ddeLink" in xml:
+    """Return the DDE field instruction found in an OOXML part, or ''.
+
+    Word field codes live in instrText runs (often split across several runs
+    to dodge scanners) or in the instr attribute of fldSimple.
+    """
+    if b"ddeLink" in xml:
         return "Excel-DDE-Verknüpfung (ddeLink)"
-    codes = b"".join(_INSTR_TEXT.findall(xml)) + b" " + b" ".join(_FLD_SIMPLE.findall(xml))
-    if not codes.strip():
+    if b"instr" not in xml:
         return ""
     import html
 
-    match = _DDE.search(html.unescape(codes.decode("utf-8", "replace")))
+    codes = [text for _, text in _iter_elements(xml, b"instrText")]
+    simple = []
+    for tag, _ in _iter_elements(xml, b"fldSimple"):
+        match = _INSTR_ATTR.search(tag)
+        if match:
+            simple.append(match.group(1) or match.group(2) or b"")
+    joined = b"".join(codes) + b" " + b" ".join(simple)
+    match = _DDE.search(html.unescape(joined.decode("utf-8", "replace")))
     return " ".join(match.group(0).split())[:200] if match else ""
 
 
@@ -138,7 +171,9 @@ def analyze_ooxml(data: bytes, name: str) -> tuple[list[dict], dict]:
                     continue
                 if lower.endswith(".rels"):
                     xml = zf.read(info)
-                    for rel in _EXTERNAL_REL.findall(xml):
+                    for rel, _ in _iter_elements(xml, b"Relationship"):
+                        if not _REL_EXTERNAL.search(rel):
+                            continue
                         rel_type = (_REL_TYPE.search(rel) or [b"", b""])[1].decode("utf-8", "replace")
                         target = (_REL_TARGET.search(rel) or [b"", b""])[1].decode("utf-8", "replace")
                         if any(rel_type.lower().endswith(t) for t in _REMOTE_LOAD_TYPES):
@@ -269,31 +304,63 @@ _PDF_NAMES = (
     "AcroForm", "Encrypt", "SubmitForm", "GoToR", "GoToE", "ImportData", "URI",
 )
 _PDF_NAME_TOKEN = re.compile(rb"/([A-Za-z0-9#]{1,40})")
-_PDF_STREAM = re.compile(rb"stream\r?\n(.*?)\r?\n?endstream", re.DOTALL)
 _PDF_URI = re.compile(rb"/URI\s*\(((?:\\.|[^\\)]){1,2000})\)")
 _PDF_HEX_ESCAPE = re.compile(rb"#([0-9A-Fa-f]{2})")
-_MAX_INFLATE = 20_000_000
-_MAX_INFLATE_TOTAL = 80_000_000
+_INFLATE_CHUNK = 4_000_000
+_INFLATE_BUDGET = 400_000_000  # decompressed bytes looked at per PDF
+_OVERLAP = 2_100               # longest token we search for, so none is cut in half
 
 
-def _pdf_layers(data: bytes):
-    """Yield the raw file plus every Flate stream we can inflate (object streams
-    hide their contents from a plain keyword search)."""
+def _pdf_layers(data: bytes, state: dict):
+    """Yield the raw file, then the content of every Flate stream in chunks.
+
+    Object streams hide their contents from a plain keyword search, so they
+    are inflated. Every "stream" keyword is tried on its own and zlib decides
+    where the data ends – the file's own length fields and "endstream"
+    markers are attacker-controlled and not relied upon. Chunks overlap
+    slightly so a keyword on a chunk border is still seen. If the budget runs
+    out, state["incomplete"] is set and the caller must report that.
+    """
     yield data
-    total = 0
-    for match in _PDF_STREAM.finditer(data):
-        blob = match.group(1)
-        if len(blob) < 8:
+    budget = _INFLATE_BUDGET
+    size = len(data)
+    pos = 0
+    while True:
+        start = data.find(b"stream", pos)
+        if start == -1:
+            return
+        pos = start + 6
+        if data[max(0, start - 3):start] == b"end":
             continue
+        offset = pos
+        if data[offset:offset + 2] == b"\r\n":
+            offset += 2
+        elif data[offset:offset + 1] in (b"\n", b"\r"):
+            offset += 1
+        # Cheap zlib-header test first: most "stream" hits are not Flate data.
+        if offset + 2 > size or data[offset] & 0x0F != 8 or ((data[offset] << 8) | data[offset + 1]) % 31:
+            continue
+        inflater = zlib.decompressobj()
+        carry = b""
         try:
-            inflater = zlib.decompressobj()
-            inflated = inflater.decompress(blob, _MAX_INFLATE)
+            while offset < size and not inflater.eof:
+                pending = data[offset:offset + 65536]
+                offset += len(pending)
+                while pending and not inflater.eof:
+                    chunk = inflater.decompress(pending, _INFLATE_CHUNK)
+                    pending = inflater.unconsumed_tail
+                    if not chunk:
+                        continue
+                    budget -= len(chunk)
+                    yield carry + chunk
+                    carry = chunk[-_OVERLAP:]
+                    if budget <= 0:
+                        state["incomplete"] = True
+                        return
         except zlib.error:
             continue
-        total += len(inflated)
-        if total > _MAX_INFLATE_TOTAL:
-            return
-        yield inflated
+        if inflater.eof:
+            pos = max(pos, offset - len(inflater.unused_data))
 
 
 def analyze_pdf(data: bytes, name: str) -> tuple[list[dict], dict]:
@@ -302,7 +369,8 @@ def analyze_pdf(data: bytes, name: str) -> tuple[list[dict], dict]:
     uris: list[str] = []
     wanted = {n.encode() for n in _PDF_NAMES}
 
-    for layer in _pdf_layers(data):
+    state: dict = {}
+    for layer in _pdf_layers(data, state):
         for token in _PDF_NAME_TOKEN.findall(layer):
             decoded = _PDF_HEX_ESCAPE.sub(lambda m: bytes([int(m.group(1), 16)]), token) if b"#" in token else token
             if decoded in wanted:
@@ -314,6 +382,13 @@ def analyze_pdf(data: bytes, name: str) -> tuple[list[dict], dict]:
                 uris.append(re.sub(rb"\\(.)", rb"\1", raw).decode("latin-1", "replace"))
 
     findings: list[dict] = []
+    if state.get("incomplete"):
+        findings.append(finding(
+            "medium", "pdf.too-large",
+            "PDF enthält übergroße komprimierte Bereiche – nicht vollständig geprüft",
+            "Das Dokument bläht sich beim Entpacken extrem auf. Der nicht gelesene Teil "
+            "kann aktive Inhalte verbergen.",
+        ))
     has_js = counts["JS"] or counts["JavaScript"]
     auto = counts["OpenAction"] or counts["AA"]
     if obfuscated:

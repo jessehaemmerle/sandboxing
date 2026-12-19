@@ -66,17 +66,23 @@ class Store:
     def set_running(self, analysis_id: str) -> None:
         self._execute("UPDATE analyses SET status='running' WHERE id=?", (analysis_id,))
 
-    def complete(self, analysis_id: str, report: dict, artifacts: dict[str, bytes]) -> None:
+    def complete(self, analysis_id: str, report: dict, artifacts: dict[str, bytes]) -> bool:
+        """Store the result. Returns False (and stores nothing) if the record
+        was deleted while its analysis was still running."""
         target = self.artifacts / analysis_id
-        shutil.rmtree(target, ignore_errors=True)
-        target.mkdir(mode=0o700)
-        for name, blob in artifacts.items():
-            (target / name).write_bytes(blob)
-        self._execute(
-            "UPDATE analyses SET status='done', verdict=?, finished_at=?, report=? WHERE id=?",
-            (report.get("verdict", {}).get("level", ""), time.time(),
-             json.dumps(report, ensure_ascii=False), analysis_id),
-        )
+        with self._lock, self._db:
+            if not self._db.execute("SELECT 1 FROM analyses WHERE id=?", (analysis_id,)).fetchone():
+                return False
+            shutil.rmtree(target, ignore_errors=True)
+            target.mkdir(mode=0o700)
+            for name, blob in artifacts.items():
+                (target / name).write_bytes(blob)
+            self._db.execute(
+                "UPDATE analyses SET status='done', verdict=?, finished_at=?, report=? WHERE id=?",
+                (report.get("verdict", {}).get("level", ""), time.time(),
+                 json.dumps(report, ensure_ascii=False), analysis_id),
+            )
+        return True
 
     def fail(self, analysis_id: str, error: str) -> None:
         self._execute(
@@ -104,9 +110,9 @@ class Store:
         return [dict(row) for row in rows]
 
     def delete(self, analysis_id: str) -> bool:
-        existed = bool(self._execute("SELECT 1 FROM analyses WHERE id=?", (analysis_id,)))
-        self._execute("DELETE FROM analyses WHERE id=?", (analysis_id,))
-        shutil.rmtree(self.artifacts / analysis_id, ignore_errors=True)
+        with self._lock, self._db:  # same lock as complete(): no artifacts can appear in between
+            existed = self._db.execute("DELETE FROM analyses WHERE id=?", (analysis_id,)).rowcount > 0
+            shutil.rmtree(self.artifacts / analysis_id, ignore_errors=True)
         self.quarantine_path(analysis_id).unlink(missing_ok=True)
         return existed
 

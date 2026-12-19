@@ -31,7 +31,7 @@ from .store import Store
 log = logging.getLogger("mailsandbox.gateway")
 
 STATIC_DIR = Path(__file__).parent / "static"
-ANALYSIS_ID = re.compile(r"^[0-9a-f]{32}$")
+ANALYSIS_ID = re.compile(r"\A[0-9a-f]{32}\Z")
 
 APP_CSP = (
     "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self'; "
@@ -50,6 +50,14 @@ def clean_filename(raw: str) -> str:
     name = unquote(raw or "").replace("\\", "/").rsplit("/", 1)[-1]
     name = "".join(ch for ch in name if unicodedata.category(ch) != "Cc")
     return name.strip()[:255] or "upload"
+
+
+def host_name(header: str) -> str:
+    """Host header without the port: "localhost:8080" -> "localhost", "[::1]:80" -> "[::1]"."""
+    host = header.strip().lower()
+    if host.startswith("["):
+        return host[: host.find("]") + 1]
+    return host.split(":", 1)[0]
 
 
 def create_app(settings: Settings | None = None, backend=None) -> FastAPI:
@@ -92,6 +100,11 @@ def create_app(settings: Settings | None = None, backend=None) -> FastAPI:
 
     @app.middleware("http")
     async def guard(request: Request, call_next):
+        # DNS rebinding: a hostile web page can point its own domain at
+        # 127.0.0.1 and would then be "same origin" with this app. Requests
+        # that do not name us by an expected host are refused.
+        if "*" not in settings.allowed_hosts and host_name(request.headers.get("host", "")) not in settings.allowed_hosts:
+            return Response("Unbekannter Host", status_code=421)
         if settings.auth_password:
             supplied = ""
             header = request.headers.get("authorization", "")

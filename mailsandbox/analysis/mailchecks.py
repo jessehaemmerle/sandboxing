@@ -9,7 +9,7 @@ from ..findings import finding
 from .urls import registrable_domain
 
 _ADDR_IN_TEXT = re.compile(r"[\w.+-]+@([\w-]+\.)+[a-z]{2,}", re.IGNORECASE)
-_AUTH_RESULT = re.compile(r"\b(spf|dkim|dmarc)\s*=\s*([a-z]+)", re.IGNORECASE)
+_AUTH_RESULT = re.compile(r"\s*(spf|dkim|dmarc)\s*=\s*([a-z]+)", re.IGNORECASE)
 
 
 def _domain(address: str) -> str:
@@ -21,26 +21,46 @@ def parse_auth_results(values: list[str]) -> dict:
 
     Only the top-most one is used: it is the one added last, i.e. by the
     receiving mail server. Lower ones may have been forged by the sender.
+    The header is read per RFC 8601 – "method=result" at the start of each
+    ";"-separated part – because property values further right (such as
+    smtp.mailfrom) contain text chosen by the sender.
     """
     result = {"spf": "", "dkim": "", "dmarc": ""}
     if not values:
         return result
-    for method, outcome in _AUTH_RESULT.findall(values[0]):
-        method = method.lower()
-        if not result[method]:
-            result[method] = outcome.lower()
+    header = re.sub(r'"(?:\\.|[^"\\])*"', '""', values[0])   # quoted strings
+    for _ in range(5):                                        # (nested) comments
+        header = re.sub(r"\([^()]*\)", " ", header)
+    for part in header.split(";")[1:]:
+        match = _AUTH_RESULT.match(part)
+        if match and not result[match.group(1).lower()]:
+            result[match.group(1).lower()] = match.group(2).lower()
     return result
 
 
 def header_findings(headers: dict) -> tuple[dict, list[dict]]:
     """Return (authentication summary, findings)."""
     findings: list[dict] = []
-    display_name, from_addr = parseaddr(headers.get("from", ""))
-    from_domain = _domain(from_addr)
+    raw_from = headers.get("from", "")
+    display_name, from_addr = parseaddr(raw_from)
     auth = parse_auth_results(headers.get("authentication_results", []))
 
-    if not headers.get("from"):
+    if not raw_from:
         findings.append(finding("medium", "mail.no-from", "Nachricht hat keinen Absender (From)"))
+    elif "@" not in from_addr:
+        # The From line breaks the rules. Mail programs still show *something*,
+        # typically the first address, while the mail really comes from the last.
+        addresses = [m.group(0) for m in _ADDR_IN_TEXT.finditer(raw_from)]
+        from_addr = addresses[-1] if addresses else ""
+        display_name = raw_from[: raw_from.rfind(from_addr)] if from_addr else raw_from
+        findings.append(finding(
+            "medium", "mail.malformed-from",
+            "Absenderzeile (From) ist regelwidrig aufgebaut",
+            "Mailprogramme und Filter lesen eine solche Zeile unterschiedlich – "
+            "ein Weg, einen falschen Absender anzuzeigen.",
+            [raw_from[:200]],
+        ))
+    from_domain = _domain(from_addr)
 
     # "PayPal Service <billing@paypal.com> <x@evil.example>" style tricks.
     shown = _ADDR_IN_TEXT.search(display_name or "")

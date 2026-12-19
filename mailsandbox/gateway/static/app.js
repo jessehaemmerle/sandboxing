@@ -250,7 +250,7 @@ function mailView(id, node) {
     h("div", { class: "viewbar" },
       h("div", { class: "segmented" }, buttons.map(([, button]) => button)),
       h("span", { class: "hint" }, hasHtml
-        ? `Links sind deaktiviert (Ziel erscheint beim Überfahren)${blocked ? ` · ${blocked} externe${blocked === 1 ? "s Bild" : " Bilder"} blockiert` : ""}`
+        ? `Links sind deaktiviert (Ziel beim Überfahren; verbindlich: Reiter „Links“)${blocked ? ` · ${blocked} externe${blocked === 1 ? "s Bild" : " Bilder"} blockiert` : ""}`
         : "Diese Nachricht hat keinen HTML-Teil.")),
     holder);
   show(hasHtml ? "html" : "text");
