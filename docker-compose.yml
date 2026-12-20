@@ -1,0 +1,120 @@
+# Mail-Sandbox – Start:  docker compose up -d --build   →  http://localhost:8080
+#
+# Netzwerk-Aufbau (das ist die eigentliche Sandbox):
+#
+#   Browser ──► gateway ──► analyzer ──► clamav          clamav-updater ──► Internet
+#               [web]       └──── Netz "sandbox": kein Internet ────┘        (nur Signaturen)
+#                                              └── gemeinsames Signatur-Volume ──┘
+#
+# Alles, was hochgeladene Dateien anfasst (analyzer, clamav), hängt
+# ausschließlich am internen Netz "sandbox" und hat keinerlei Weg nach außen.
+# Der einzige Dienst mit Internet (clamav-updater) sieht nie eine Datei.
+
+services:
+  gateway:
+    build:
+      context: .
+      target: gateway
+    restart: unless-stopped
+    ports:
+      # Nur lokal erreichbar. Die App ist anonym und ohne Anmeldung – wer sie
+      # im Netzwerk freigibt (SANDBOX_BIND, Reverse-Proxy mit TLS), gibt sie
+      # für alle frei, die sie erreichen können (siehe README).
+      - "${SANDBOX_BIND:-127.0.0.1}:${SANDBOX_PORT:-8080}:8080"
+    environment:
+      ANALYZER_URL: http://analyzer:8081
+      ALLOWED_HOSTS: ${SANDBOX_ALLOWED_HOSTS:-localhost,127.0.0.1}
+      MAX_UPLOAD_MB: ${MAX_UPLOAD_MB:-50}
+      RETENTION_HOURS: ${RETENTION_HOURS:-72}
+      MAX_PENDING: ${MAX_PENDING:-20}
+    volumes:
+      - data:/data
+    networks: [web, sandbox]
+    depends_on: [analyzer]
+    read_only: true
+    tmpfs: [/tmp]
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    pids_limit: 200
+    mem_limit: 512m
+
+  analyzer:
+    build:
+      context: .
+      target: analyzer
+    restart: unless-stopped
+    environment:
+      CLAMD_HOST: clamav
+      MAX_UPLOAD_MB: ${MAX_UPLOAD_MB:-50}
+      # Zusicherung an den Analyzer, dass er an keinem Netz mit Außenverbindung
+      # hängt (siehe "networks" unten). Nur dann rendert er Dokumente zu Bildern.
+      SANDBOX_NETWORK_ISOLATED: "1"
+      # Eigene YARA-Regeln: Verzeichnis unten einbinden und Zeile aktivieren.
+      # YARA_EXTRA_RULES: /rules
+    # volumes:
+    #   - ./rules:/rules:ro
+    networks: [sandbox]
+    depends_on:
+      clamav:
+        condition: service_healthy
+    read_only: true
+    tmpfs:
+      - /work:size=2g,mode=1777
+      - /tmp:size=256m,mode=1777
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    pids_limit: 512
+    mem_limit: 4g
+    cpus: 2.0
+    # Noch stärkere Abschottung mit gVisor (falls installiert):
+    # runtime: runsc
+
+  # Virenscanner: bekommt Dateien vom Analyzer, hat selbst kein Internet.
+  clamav:
+    image: clamav/clamav:stable
+    restart: unless-stopped
+    environment:
+      CLAMAV_NO_FRESHCLAMD: "true"
+      CLAMD_CONF_StreamMaxLength: 200M
+      CLAMD_CONF_MaxScanSize: 400M
+      CLAMD_CONF_MaxFileSize: 200M
+    volumes:
+      - clamav-db:/var/lib/clamav
+    networks: [sandbox]
+    healthcheck:
+      test: ["CMD", "clamdcheck.sh"]
+      interval: 10s
+      timeout: 5s
+      retries: 60
+      start_period: 30s
+    cap_drop: [ALL]
+    cap_add: [CHOWN, DAC_OVERRIDE, FOWNER, SETUID, SETGID]
+    security_opt: ["no-new-privileges:true"]
+    mem_limit: 4g
+
+  # Signatur-Updates: einziger Dienst mit Internetzugang – sieht nie eine
+  # hochgeladene Datei. Schreibt neue Signaturen in das gemeinsame Volume;
+  # der Scanner lädt sie bei seiner regelmäßigen Selbstprüfung nach.
+  clamav-updater:
+    image: clamav/clamav:stable
+    restart: unless-stopped
+    environment:
+      CLAMAV_NO_CLAMD: "true"
+      FRESHCLAM_CHECKS: "12"
+    volumes:
+      - clamav-db:/var/lib/clamav
+    networks: [updates]
+    cap_drop: [ALL]
+    cap_add: [CHOWN, DAC_OVERRIDE, FOWNER, SETUID, SETGID]
+    security_opt: ["no-new-privileges:true"]
+    mem_limit: 1g
+
+networks:
+  web: {}
+  sandbox:
+    internal: true
+  updates: {}
+
+volumes:
+  data: {}
+  clamav-db: {}

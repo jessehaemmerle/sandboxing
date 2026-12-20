@@ -1,0 +1,42 @@
+<!doctype html>
+<html lang="de">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="robots" content="noindex">
+  <title>Mail-Sandbox</title>
+  <link rel="stylesheet" href="/static/style.css">
+  <script src="/static/app.js" defer></script>
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <span class="brand-mark" aria-hidden="true"></span>
+      <div>
+        <h1>Mail-Sandbox</h1>
+        <p>E-Mails und Anhänge isoliert öffnen und prüfen</p>
+      </div>
+    </div>
+    <div id="engines" class="engines" aria-live="polite"></div>
+  </header>
+
+  <main class="layout">
+    <aside class="sidebar">
+      <label id="dropzone" class="dropzone" tabindex="0">
+        <input id="file-input" type="file" multiple hidden>
+        <strong>Datei hierher ziehen</strong>
+        <span>oder klicken, um auszuwählen</span>
+        <small id="dropzone-hint">.eml, .msg oder ein einzelner Anhang</small>
+      </label>
+      <p id="upload-error" class="error" role="alert" hidden></p>
+      <div class="list-head">
+        <h2>Meine Analysen</h2>
+        <small id="retention"></small>
+      </div>
+      <ul id="analysis-list" class="analysis-list"></ul>
+    </aside>
+
+    <section id="detail" class="detail" aria-live="polite"></section>
+  </main>
+</body>
+</html>
