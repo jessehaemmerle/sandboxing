@@ -108,7 +108,6 @@ def settings(tmp_path) -> Settings:
     s.work_dir = tmp_path / "work"
     s.clamd_host = s.clamd_socket = ""
     s.analyzer_url = ""
-    s.auth_password = ""
     s.allowed_hosts = ["testserver"]
     s.retention_hours = 72
     return s

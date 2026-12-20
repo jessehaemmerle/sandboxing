@@ -99,10 +99,20 @@ class Store:
         record["report"] = json.loads(raw) if raw else None
         return record
 
-    def list(self, limit: int = 200) -> list[dict]:
+    def summaries(self, analysis_ids: list[str]) -> list[dict]:
+        """Status lines for exactly the given ids – there is no way to list
+        analyses one does not already know the id of."""
+        if not analysis_ids:
+            return []
+        marks = ",".join("?" * len(analysis_ids))
         rows = self._execute(
-            f"SELECT {_SUMMARY_COLUMNS} FROM analyses ORDER BY created_at DESC LIMIT ?", (limit,))
+            f"SELECT {_SUMMARY_COLUMNS} FROM analyses WHERE id IN ({marks}) ORDER BY created_at DESC",
+            tuple(analysis_ids))
         return [dict(row) for row in rows]
+
+    def pending_count(self) -> int:
+        return self._execute(
+            "SELECT COUNT(*) AS n FROM analyses WHERE status IN ('queued','running')")[0]["n"]
 
     def unfinished(self) -> list[dict]:
         rows = self._execute(

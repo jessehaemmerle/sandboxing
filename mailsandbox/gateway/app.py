@@ -3,11 +3,15 @@
 The gateway never parses an uploaded file. It stores the bytes in quarantine,
 hands them to the analyzer, keeps the resulting report and the harmless
 previews, and deletes the original.
+
+Access model: anonymous. There are no accounts, no passwords and no
+sessions, and the server keeps no record of who uploaded what. Every upload
+gets a random 128-bit id; knowing that id is the only way to see or delete
+the analysis. Nothing lists analyses – a browser remembers its own ids.
 """
 
 from __future__ import annotations
 
-import base64
 import hashlib
 import logging
 import re
@@ -76,7 +80,8 @@ def create_app(settings: Settings | None = None, backend=None) -> FastAPI:
             result = backend.analyze(path, filename)
             store.complete(analysis_id, result.report, result.artifacts)
         except Exception as exc:
-            log.exception("analysis %s failed", analysis_id)
+            # Deliberately without the id: logs must not hold the keys to reports.
+            log.error("analysis failed: %s", type(exc).__name__)
             store.fail(analysis_id, str(exc) or type(exc).__name__)
         finally:
             path.unlink(missing_ok=True)
@@ -105,18 +110,6 @@ def create_app(settings: Settings | None = None, backend=None) -> FastAPI:
         # that do not name us by an expected host are refused.
         if "*" not in settings.allowed_hosts and host_name(request.headers.get("host", "")) not in settings.allowed_hosts:
             return Response("Unbekannter Host", status_code=421)
-        if settings.auth_password:
-            supplied = ""
-            header = request.headers.get("authorization", "")
-            if header.lower().startswith("basic "):
-                try:
-                    supplied = base64.b64decode(header[6:], validate=True).decode("utf-8")
-                except (ValueError, UnicodeDecodeError):
-                    supplied = ""
-            expected = f"{settings.auth_user}:{settings.auth_password}"
-            if not secrets.compare_digest(supplied.encode(), expected.encode()):
-                return Response("Anmeldung erforderlich", status_code=401,
-                                headers={"WWW-Authenticate": 'Basic realm="Mail-Sandbox", charset="UTF-8"'})
         # Cross-site request forgery: state-changing calls must come from our
         # own script (custom header) and, where the browser says so, our origin.
         if request.method not in ("GET", "HEAD", "OPTIONS"):
@@ -153,16 +146,26 @@ def create_app(settings: Settings | None = None, backend=None) -> FastAPI:
             "retention_hours": settings.retention_hours,
         }
 
-    @app.get("/api/analyses")
-    def list_analyses() -> list[dict]:
+    @app.post("/api/analyses/lookup")
+    async def lookup(request: Request) -> list[dict]:
+        """Status of the analyses whose ids the caller already knows."""
+        try:
+            ids = (await request.json()).get("ids", [])
+        except (ValueError, AttributeError):
+            raise HTTPException(400, "Ungültige Anfrage") from None
+        if not isinstance(ids, list) or len(ids) > 200:
+            raise HTTPException(400, "Ungültige Anfrage")
         store.purge_older_than(settings.retention_hours)
-        return store.list()
+        return store.summaries([i for i in ids if isinstance(i, str) and ANALYSIS_ID.match(i)])
 
     @app.post("/api/analyses", status_code=201)
     async def upload(request: Request) -> dict:
         declared = request.headers.get("content-length", "")
         if declared.isdigit() and int(declared) > settings.max_upload_bytes:
             raise HTTPException(413, f"Datei ist größer als {settings.max_upload_mb} MB")
+        store.purge_older_than(settings.retention_hours)
+        if store.pending_count() >= settings.max_pending:
+            raise HTTPException(429, "Gerade werden sehr viele Dateien geprüft – bitte gleich noch einmal versuchen")
         analysis_id = secrets.token_hex(16)
         filename = clean_filename(request.headers.get("x-filename", ""))
         path = store.quarantine_path(analysis_id)

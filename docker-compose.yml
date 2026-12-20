@@ -17,16 +17,16 @@ services:
       target: gateway
     restart: unless-stopped
     ports:
-      # Nur lokal erreichbar. Für Zugriff im Netzwerk: Reverse-Proxy mit TLS
-      # davorsetzen und SANDBOX_PASSWORD setzen (siehe README).
+      # Nur lokal erreichbar. Die App ist anonym und ohne Anmeldung – wer sie
+      # im Netzwerk freigibt (SANDBOX_BIND, Reverse-Proxy mit TLS), gibt sie
+      # für alle frei, die sie erreichen können (siehe README).
       - "${SANDBOX_BIND:-127.0.0.1}:${SANDBOX_PORT:-8080}:8080"
     environment:
       ANALYZER_URL: http://analyzer:8081
-      SANDBOX_USER: ${SANDBOX_USER:-sandbox}
-      SANDBOX_PASSWORD: ${SANDBOX_PASSWORD:-}
       ALLOWED_HOSTS: ${SANDBOX_ALLOWED_HOSTS:-localhost,127.0.0.1}
       MAX_UPLOAD_MB: ${MAX_UPLOAD_MB:-50}
       RETENTION_HOURS: ${RETENTION_HOURS:-72}
+      MAX_PENDING: ${MAX_PENDING:-20}
     volumes:
       - data:/data
     networks: [web, sandbox]

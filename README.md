@@ -98,6 +98,27 @@ Beleg. Zwei Grundsätze gelten durchgehend:
 5. **Der Virenscanner hat ebenfalls kein Internet.** Signatur-Updates holt ein
    getrennter Dienst, der nie eine hochgeladene Datei sieht.
 
+## Anonym und ohne Anmeldung
+
+Die App kennt keine Konten, keine Passwörter und keine Sitzungen.
+
+- **Der Link ist der Schlüssel.** Jede Analyse erhält eine zufällige
+  128-Bit-Kennung. Nur wer sie kennt, kann das Ergebnis ansehen oder löschen.
+  Den Link weiterzugeben heißt, das Ergebnis zu teilen.
+- **Es gibt keine Liste.** Der Server bietet keine Möglichkeit, Analysen
+  aufzuzählen. „Meine Analysen“ merkt sich ausschließlich der eigene Browser
+  (lokaler Speicher) – in einem anderen Browser oder nach dem Löschen der
+  Browserdaten ist die Liste leer; die Analysen bleiben über ihre Links
+  erreichbar, bis sie ablaufen.
+- **Nichts wird protokolliert.** Der Server schreibt kein Zugriffsprotokoll,
+  speichert keine IP-Adressen und setzt keine Cookies. Gespeichert werden nur
+  Bericht und Vorschaubilder – bis zum Ablauf (`RETENTION_HOURS`) oder bis
+  jemand mit dem Link sie löscht. Die Originaldatei wird direkt nach der
+  Analyse entfernt.
+- **Vorgeschaltete Dienste gehören nicht dazu.** Ein Reverse-Proxy davor führt
+  meist ein eigenes Zugriffsprotokoll, in dem auch die Kennungen stehen können.
+  Wer Anonymität zusichern will, muss das dort ebenfalls abschalten.
+
 ## Grenzen – bitte lesen
 
 - **„Keine Bedrohung gefunden“ ist kein Freibrief.** Brandneue oder gezielt
@@ -124,19 +145,18 @@ Werte in `.env` setzen (Vorlage: `.env.example`).
 
 | Variable | Standard | Bedeutung |
 |----------|----------|-----------|
-| `SANDBOX_PASSWORD` | leer | Passwort für die Oberfläche (HTTP Basic). Leer = ohne Anmeldung |
-| `SANDBOX_USER` | `sandbox` | Benutzername dazu |
 | `SANDBOX_BIND` | `127.0.0.1` | Adresse, an der die Oberfläche lauscht |
 | `SANDBOX_PORT` | `8080` | Port |
 | `SANDBOX_ALLOWED_HOSTS` | `localhost,127.0.0.1` | Hostnamen, unter denen die Oberfläche aufgerufen werden darf (Schutz gegen DNS-Rebinding) |
 | `MAX_UPLOAD_MB` | `50` | maximale Dateigröße |
 | `RETENTION_HOURS` | `72` | Analysen werden danach automatisch gelöscht (`0` = nie) |
+| `MAX_PENDING` | `20` | so viele Analysen dürfen gleichzeitig warten oder laufen; darüber hinaus wird der Upload kurz abgewiesen |
 
 **Betrieb im Netzwerk:** Standardmäßig ist die Oberfläche nur vom selben Rechner
-erreichbar. Für mehrere Nutzer einen Reverse-Proxy mit TLS davorsetzen,
-`SANDBOX_PASSWORD` setzen und den öffentlichen Hostnamen in
-`SANDBOX_ALLOWED_HOSTS` eintragen – die Berichte enthalten Inhalte privater
-E-Mails.
+erreichbar. Wer sie freigibt (`SANDBOX_BIND`, Reverse-Proxy mit TLS, Hostname in
+`SANDBOX_ALLOWED_HOSTS`), gibt sie für **alle** frei, die sie erreichen können –
+es gibt bewusst keine Anmeldung. Wer den Kreis einschränken will, tut das davor:
+im Reverse-Proxy, per VPN oder Firewall.
 
 **Eigene YARA-Regeln:** `*.yar`-Dateien in ein Verzeichnis `rules/` legen und die
 beiden auskommentierten Zeilen beim Dienst `analyzer` in `docker-compose.yml`

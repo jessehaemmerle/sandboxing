@@ -8,6 +8,29 @@
  * sandboxed iframe that the server additionally locks down by CSP.
  */
 
+/*
+ * Anonymous by design: the server has no accounts and no list of analyses.
+ * Which analyses are "mine" is known only to this browser (localStorage);
+ * each one is reachable solely through its random id.
+ */
+const mine = {
+  key: "mailsandbox.analyses",
+  memory: [],
+  load() {
+    try {
+      const stored = JSON.parse(localStorage.getItem(this.key) || "[]");
+      this.memory = Array.isArray(stored) ? stored.filter((id) => /^[0-9a-f]{32}$/.test(id)) : [];
+    } catch (_) { /* storage blocked (private mode): keep the in-memory list */ }
+    return this.memory;
+  },
+  save(ids) {
+    this.memory = ids.slice(0, 200);
+    try { localStorage.setItem(this.key, JSON.stringify(this.memory)); } catch (_) { /* in-memory only */ }
+  },
+  add(id) { this.save([id, ...this.load().filter((other) => other !== id)]); },
+  remove(id) { this.save(this.load().filter((other) => other !== id)); },
+};
+
 const api = {
   async json(path, options) {
     const response = await fetch(path, options);
@@ -31,6 +54,13 @@ const api = {
   },
   remove(id) {
     return this.json(`/api/analyses/${id}`, { method: "DELETE", headers: { "X-Requested-With": "mailsandbox" } });
+  },
+  lookup(ids) {
+    return this.json("/api/analyses/lookup", {
+      method: "POST",
+      body: JSON.stringify({ ids }),
+      headers: { "Content-Type": "application/json", "X-Requested-With": "mailsandbox" },
+    });
   },
 };
 
@@ -121,7 +151,7 @@ async function loadHealth() {
 function renderList() {
   const list = $("analysis-list");
   if (!state.list.length) {
-    list.replaceChildren(h("li", { class: "empty" }, "Noch keine Analysen."));
+    list.replaceChildren(h("li", { class: "empty" }, "Noch keine Analysen in diesem Browser."));
     return;
   }
   list.replaceChildren(...state.list.map((item) => {
@@ -141,11 +171,15 @@ function renderList() {
 }
 
 async function refreshList() {
+  const ids = mine.load();
   try {
-    state.list = await api.json("/api/analyses");
+    state.list = ids.length ? await api.lookup(ids) : [];
   } catch (_) {
     return;
   }
+  // Forget ids the server no longer knows (deleted or expired).
+  const alive = new Set(state.list.map((item) => item.id));
+  if (ids.some((id) => !alive.has(id))) mine.save(ids.filter((id) => alive.has(id)));
   renderList();
   const busy = state.list.some((item) => item.status === "queued" || item.status === "running");
   clearTimeout(state.timer);
@@ -167,6 +201,7 @@ async function uploadFiles(files) {
   for (const file of files) {
     try {
       lastId = (await api.upload(file)).id;
+      mine.add(lastId);
     } catch (error) {
       errorBox.textContent = `„${file.name}“: ${error.message}`;
       errorBox.hidden = false;
@@ -200,7 +235,8 @@ function renderPlaceholder() {
     h("ul", null,
       h("li", null, "Die Datei wird in einer abgeschotteten Umgebung ohne Internetzugang zerlegt – nichts davon wird auf Ihrem Gerät ausgeführt."),
       h("li", null, "Virenscanner, Erkennungsregeln und Prüfungen auf Phishing-Merkmale laufen automatisch."),
-      h("li", null, "Sie sehen Nachricht und Anhänge nur als entschärfte Darstellung: Links sind deaktiviert, externe Inhalte blockiert, Dokumente werden als Bilder gezeigt."))));
+      h("li", null, "Sie sehen Nachricht und Anhänge nur als entschärfte Darstellung: Links sind deaktiviert, externe Inhalte blockiert, Dokumente werden als Bilder gezeigt."),
+      h("li", null, "Anonym und ohne Anmeldung: kein Konto, keine Protokollierung, wer was hochlädt. Ein Ergebnis sieht nur, wer dessen Link kennt; die Liste links liegt allein in diesem Browser."))));
 }
 
 function findingCard(f, showFile) {
@@ -336,6 +372,7 @@ function renderDetail() {
     onclick: async () => {
       if (!confirm("Analyse und Vorschauen endgültig löschen?")) return;
       await api.remove(record.id);
+      mine.remove(record.id);
       location.hash = "";
       await refreshList();
     },
@@ -409,7 +446,8 @@ function renderDetail() {
     caveats.length ? h("div", { class: "caveats" }, caveats.map((text) => h("div", { class: "caveat" }, text))) : null,
     h("div", { class: "facts" },
       h("span", null, record.filename), h("span", null, formatSize(record.size)), h("span", null, formatTime(record.created_at)),
-      h("span", null, "SHA-256 ", h("code", null, record.sha256))),
+      h("span", null, "SHA-256 ", h("code", null, record.sha256)),
+      h("span", null, "Wer den Link dieser Seite kennt, kann das Ergebnis sehen und löschen.")),
     h("div", { class: "tabs", role: "tablist" }, tabs.map(([key, label, count]) => h("button", {
       class: "tab", type: "button", role: "tab", "aria-selected": String(key === state.tab),
       onclick: () => { state.tab = key; renderDetail(); },
@@ -423,8 +461,19 @@ async function loadDetail(id) {
   } catch (_) {
     state.record = null;
     state.selected = null;
+    mine.remove(id);
+    renderMissing();
+    return;
   }
+  // Opened through a link someone passed on: remember it here as well.
+  if (!mine.load().includes(id)) { mine.add(id); refreshList(); }
   renderDetail();
+}
+
+function renderMissing() {
+  mount($("detail"), h("div", { class: "placeholder" },
+    h("h2", null, "Diese Analyse gibt es nicht (mehr)."),
+    h("p", null, "Sie wurde gelöscht, ist abgelaufen oder der Link ist unvollständig.")));
 }
 
 async function route() {

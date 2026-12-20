@@ -23,8 +23,9 @@ class Settings:
     max_upload_mb: int = field(default_factory=lambda: _int("MAX_UPLOAD_MB", 50))
     retention_hours: int = field(default_factory=lambda: _int("RETENTION_HOURS", 72))
     workers: int = field(default_factory=lambda: max(1, _int("WORKERS", 2)))
-    auth_user: str = field(default_factory=lambda: os.environ.get("SANDBOX_USER", "sandbox"))
-    auth_password: str = field(default_factory=lambda: os.environ.get("SANDBOX_PASSWORD", ""))
+    # There are no accounts. Without a login the only brake on abuse is this
+    # cap on analyses that are waiting or running at the same time.
+    max_pending: int = field(default_factory=lambda: max(1, _int("MAX_PENDING", 20)))
     # Host names under which the UI may be addressed ("*" = any). Protects a
     # locally running instance against DNS-rebinding attacks from web pages.
     allowed_hosts: list[str] = field(default_factory=lambda: [

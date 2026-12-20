@@ -131,6 +131,12 @@ def client(settings):
         yield test_client
 
 
+def lookup(client, ids):
+    response = client.post("/api/analyses/lookup", json={"ids": ids}, headers=HEADERS)
+    assert response.status_code == 200
+    return response.json()
+
+
 def wait_done(client, analysis_id, timeout=60):
     deadline = time.time() + timeout
     while time.time() < deadline:
@@ -148,7 +154,7 @@ def test_upload_analyse_view_delete(client, settings):
     record = wait_done(client, analysis_id)
     assert record["status"] == "done" and record["filename"] == "Mahnung.eml"
     assert record["report"]["verdict"]["level"] == "malicious"
-    assert client.get("/api/analyses").json()[0]["verdict"] == "malicious"
+    assert lookup(client, [analysis_id])[0]["verdict"] == "malicious"
     # The original is gone once the analysis has finished.
     assert not list((settings.data_dir / "quarantine").iterdir())
 
@@ -196,13 +202,69 @@ def test_artifact_paths_cannot_escape(client):
     assert client.get("/api/analyses/" + "g" * 32).status_code == 404
 
 
-def test_password_protection(settings):
-    settings.auth_password = "geheim"
-    with TestClient(create_app(settings)) as client:
-        assert client.get("/api/analyses").status_code == 401
-        assert client.get("/").status_code == 401
-        assert client.get("/api/analyses", auth=("sandbox", "falsch")).status_code == 401
-        assert client.get("/api/analyses", auth=("sandbox", "geheim")).status_code == 200
+def test_there_is_no_login_and_no_way_to_list_analyses(client):
+    """Anonymous: no credentials are ever asked for, and the only way to an
+    analysis is knowing its id."""
+    mine = client.post("/api/analyses", content=clean_mail(), headers=HEADERS).json()["id"]
+    theirs = client.post("/api/analyses", content=phishing_mail(), headers=HEADERS).json()["id"]
+    wait_done(client, mine)
+    wait_done(client, theirs)
+
+    for path in ("/", "/api/health", f"/api/analyses/{mine}"):
+        response = client.get(path, headers={"Authorization": "Basic Zm9vOmJhcg=="})
+        assert response.status_code == 200 and "www-authenticate" not in response.headers
+    assert "set-cookie" not in client.get("/").headers
+
+    assert client.get("/api/analyses").status_code in (404, 405), "no listing endpoint"
+    assert lookup(client, []) == []
+    assert [r["id"] for r in lookup(client, [mine])] == [mine]
+    # Guessing or malformed ids yield nothing, and nothing about other analyses.
+    assert lookup(client, ["0" * 32, "x", 7, "../" + theirs, mine.upper()]) == []
+    assert "report" not in lookup(client, [mine])[0]
+    assert client.post("/api/analyses/lookup", json={"ids": ["0" * 32] * 201}, headers=HEADERS).status_code == 400
+    assert client.post("/api/analyses/lookup", content=b"nope", headers=HEADERS).status_code == 400
+    assert client.post("/api/analyses/lookup", json={"ids": [mine]}).status_code == 403  # CSRF rule still applies
+
+
+def test_uploads_are_refused_while_the_queue_is_full(settings):
+    import threading
+
+    from mailsandbox.runner import AnalysisResult
+
+    release = threading.Event()
+
+    class SlowBackend:
+        def analyze(self, path, filename):
+            release.wait(10)
+            return AnalysisResult({"root": {}, "verdict": {"level": "clean"}}, {})
+
+        def health(self):
+            return {}
+
+    settings.max_pending = 3
+    with TestClient(create_app(settings, SlowBackend())) as client:
+        ids = [client.post("/api/analyses", content=b"x", headers=HEADERS) for _ in range(3)]
+        assert [r.status_code for r in ids] == [201, 201, 201]
+        assert client.post("/api/analyses", content=b"x", headers=HEADERS).status_code == 429
+        release.set()
+        for response in ids:
+            wait_done(client, response.json()["id"])
+        assert client.post("/api/analyses", content=b"x", headers=HEADERS).status_code == 201
+
+
+def test_logs_do_not_contain_analysis_ids(settings, caplog):
+    class FailingBackend:
+        def analyze(self, path, filename):
+            raise RuntimeError("kaputt")
+
+        def health(self):
+            return {}
+
+    with TestClient(create_app(settings, FailingBackend())) as client:
+        analysis_id = client.post("/api/analyses", content=b"x", headers=HEADERS).json()["id"]
+        assert wait_done(client, analysis_id)["status"] == "error"
+    assert caplog.records, "the failure itself is still logged"
+    assert analysis_id not in caplog.text
 
 
 def test_old_analyses_are_purged(client, settings):
@@ -210,18 +272,21 @@ def test_old_analyses_are_purged(client, settings):
     wait_done(client, analysis_id)
     store = client.app.state.store
     store._execute("UPDATE analyses SET created_at = created_at - ?", (settings.retention_hours * 3600 + 60,))
-    assert client.get("/api/analyses").json() == []
+    assert lookup(client, [analysis_id]) == []
     assert not (settings.data_dir / "artifacts" / analysis_id).exists()
+    assert client.get(f"/api/analyses/{analysis_id}").status_code == 404
 
 
 # -- findings of the independent review ----------------------------------------
 
 def test_unknown_host_header_is_refused(client):
     """DNS rebinding: a foreign host name pointing at us must not get data."""
-    for path in ("/", "/api/analyses", "/api/health"):
+    for path in ("/", "/api/health", "/api/analyses/" + "0" * 32):
         assert client.get(path, headers={"Host": "attacker.example:8080"}).status_code == 421
     assert client.delete("/api/analyses/" + "0" * 32, headers={**HEADERS, "Host": "attacker.example"}).status_code == 421
-    assert client.get("/api/analyses", headers={"Host": "testserver:8080"}).status_code == 200
+    assert client.post("/api/analyses/lookup", json={"ids": []},
+                       headers={**HEADERS, "Host": "attacker.example"}).status_code == 421
+    assert client.get("/api/health", headers={"Host": "testserver:8080"}).status_code == 200
 
 
 def test_scanner_errors_make_the_result_incomplete(tmp_path, settings, fake_clamd, monkeypatch):
@@ -254,7 +319,7 @@ def test_delete_while_running_leaves_nothing_behind(settings):
         release.set()
         time.sleep(0.5)
         assert not (settings.data_dir / "artifacts" / analysis_id).exists()
-        assert client.get("/api/analyses").json() == []
+        assert lookup(client, [analysis_id]) == []
 
 
 @pytest.mark.skipif(not shutil.which("pdftoppm"), reason="poppler not installed")
